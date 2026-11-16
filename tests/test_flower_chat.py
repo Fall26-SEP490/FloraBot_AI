@@ -99,3 +99,43 @@ def test_fabricated_candidate_is_rejected():
             },
         )
     assert result.status_code == 503
+
+
+def test_kiosk_question_has_context_when_no_product_matches():
+    def provider(request):
+        body = json.loads(request.content)
+        prompt = body["systemInstruction"]["parts"][0]["text"]
+        assert "địa chỉ nhận hoa" in prompt
+        assert "Câu ngắn, viết tắt" in prompt
+        data = json.loads(body["contents"][0]["parts"][0]["text"])
+        assert data["question"] == "Tủ K-HCM-12 nhận hoa ở đâu vậy?"
+        assert not data["candidates"]
+        assert data["kiosks"][0]["address"] == "12 Nguyễn Du"
+        assert data["kiosks"][0]["preorderAvailable"] is True
+        assert data["kiosks"][0]["distanceKm"] == 1.2
+        return reply("FLOWERS", [])
+
+    with client(provider) as api:
+        result = api.post(
+            "/flower-chat",
+            headers=HEADERS,
+            json={
+                "question": "Tủ K-HCM-12 nhận hoa ở đâu vậy?",
+                "audience": "customer",
+                "candidates": [],
+                "kiosks": [
+                    {
+                        "code": "K-HCM-12",
+                        "name": "Tủ HCM 12",
+                        "shopName": "Shop hoa",
+                        "address": "12 Nguyễn Du",
+                        "status": "OFFLINE",
+                        "preorderAvailable": True,
+                        "distanceKm": 1.2,
+                    }
+                ],
+            },
+        )
+    assert result.status_code == 200
+    assert result.json()["intent"] == "FLOWERS"
+    assert result.json()["suggestions"] == []
