@@ -640,3 +640,63 @@ def test_poisson_nonfinite_target_forecast_falls_back_to_weekday_baseline(
     assert prod.forecast_invoice_count is not None
     assert math.isfinite(prod.forecast_invoice_count)
     assert any("Poisson regression on full history failed" in w for w in resp.warnings)
+
+
+@pytest.mark.parametrize("status", [408, 502, 503, 504])
+def test_seller_explanations_recover_transient_failure_without_changing_forecast(
+    status,
+):
+    calls = []
+
+    def provider(request):
+        calls.append(request)
+        body = json.loads(request.content)
+        assert body["generationConfig"]["maxOutputTokens"] == 4096
+        if len(calls) == 1:
+            return httpx.Response(status)
+        return gemini_explanation_response(
+            [
+                {
+                    "product_id": PROD_1,
+                    "explanation": "Cân nhắc chuẩn bị hoa theo lịch sử bán đã ghi nhận.",
+                }
+            ]
+        )
+
+    payload = sample_request_payload(pos_obs_days=25)
+    payload["include_explanations"] = True
+    expected = calculate_forecast_statistics(
+        SeasonalForecastRequest.model_validate(payload)
+    )
+    with TestClient(
+        create_app(SETTINGS, transport=httpx.MockTransport(provider))
+    ) as api:
+        result = api.post("/seasonal/forecast", headers=HEADERS, json=payload)
+    assert result.status_code == 200
+    assert len(calls) == 2
+    p = result.json()["products"][0]
+    assert p["explanation_source"] == "GEMINI"
+    assert p["forecast_units"] == expected.products[0].forecast_units
+    assert p["forecast_invoice_count"] == expected.products[0].forecast_invoice_count
+
+
+@pytest.mark.parametrize(
+    "status,headers,count",
+    [(503, {}, 2), (503, {"Retry-After": "30"}, 1), (429, {}, 1), (401, {}, 1)],
+)
+def test_seller_retries_are_bounded_and_preserve_fallback(status, headers, count):
+    calls = []
+
+    def provider(request):
+        calls.append(request)
+        return httpx.Response(status, headers=headers)
+
+    payload = sample_request_payload(pos_obs_days=25)
+    payload["include_explanations"] = True
+    with TestClient(
+        create_app(SETTINGS, transport=httpx.MockTransport(provider))
+    ) as api:
+        result = api.post("/seasonal/forecast", headers=HEADERS, json=payload)
+    assert result.status_code == 200
+    assert len(calls) == count
+    assert result.json()["products"][0]["explanation_source"] == "FALLBACK"

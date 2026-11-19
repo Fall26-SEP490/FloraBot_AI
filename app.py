@@ -30,7 +30,7 @@ class Settings:
     api_key: str = ""
     model: str = ""
     deadline_seconds: float = 1.7
-    seller_deadline_seconds: float = 8.0
+    seller_deadline_seconds: float = 18.0
     chat_deadline_seconds: float = 18.0
 
     @classmethod
@@ -40,7 +40,7 @@ class Settings:
             api_key=os.getenv("GEMINI_API_KEY", ""),
             model=os.getenv("GEMINI_MODEL", ""),
             deadline_seconds=float(os.getenv("ADVISOR_DEADLINE_SECONDS", "1.7")),
-            seller_deadline_seconds=float(os.getenv("SELLER_DEADLINE_SECONDS", "8.0")),
+            seller_deadline_seconds=float(os.getenv("SELLER_DEADLINE_SECONDS", "18.0")),
             chat_deadline_seconds=float(
                 os.getenv("FLOWER_CHAT_DEADLINE_SECONDS", "18.0")
             ),

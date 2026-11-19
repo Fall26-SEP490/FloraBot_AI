@@ -131,3 +131,16 @@ per attempt and 0.3 seconds before retry. Cancellation propagates. BE must allow
 with the matching BE timeout change; no model/key or FE design changes are needed.
 This improves transient recovery, but persistent provider failures still return
 503. The legacy /suggest and seasonal forecast deadlines are unchanged.
+
+## Seller forecast explanation recovery
+
+Seller explanations now allow up to 4096 output tokens for at most ten products,
+with a combined 18-second provider budget, per-attempt 10 seconds and at most one
+retry on 408/502/503/504 or transport/timeouts. Retry-After, quota and auth errors
+are not retried. BE seasonal forecast deadline is 22 seconds (typed client24s).
+Numeric forecasts and insufficient-history rules do not change. Missing provider
+explanations still use deterministic FALLBACK; Gemini never supplies forecast numbers.
+Sanitized logs record error type/status or incomplete output, never prompts/keys.
+FLOWER_CHAT remains18s/BE20s. The low-latency kiosk survey /suggest retains its
+existing short budget and deterministic fallback. WALK_IN chat shares the chat
+recovery and remains filtered to available artificial bouquets in the selected ONLINE kiosk.

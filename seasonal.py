@@ -1,6 +1,7 @@
 import asyncio
 import calendar
 import json
+import logging
 import math
 import re
 import warnings as py_warnings
@@ -718,33 +719,54 @@ async def enrich_with_gemini_explanations(
         ],
         "generationConfig": {
             "temperature": 0.2,
-            "maxOutputTokens": 1024,
+            "maxOutputTokens": 4096,
             "responseMimeType": "application/json",
             "responseSchema": SELLER_EXPLANATION_SCHEMA,
         },
     }
 
-    # Bounded to at most 8.0s per specification
-    deadline = min(getattr(settings, "seller_deadline_seconds", 8.0), 8.0)
-
+    # Ten product explanations need more output room than a single chat answer.
+    # Retry only transient provider failures, within one shared time budget.
+    deadline = min(getattr(settings, "seller_deadline_seconds", 18.0), 18.0)
     try:
         async with asyncio.timeout(deadline):
-            async with client.stream(
-                "POST",
-                f"https://generativelanguage.googleapis.com/v1beta/models/{settings.model}:generateContent",
-                headers={"x-goog-api-key": settings.api_key},
-                json=body,
-            ) as res:
-                res.raise_for_status()
-                raw = bytearray()
-                async for chunk in res.aiter_bytes():
-                    raw.extend(chunk)
-                    if len(raw) > 32768:
-                        return
+            for attempt in range(2):
+                try:
+                    async with asyncio.timeout(10.0):
+                        async with client.stream(
+                            "POST",
+                            f"https://generativelanguage.googleapis.com/v1beta/models/{settings.model}:generateContent",
+                            headers={"x-goog-api-key": settings.api_key},
+                            json=body,
+                        ) as res:
+                            res.raise_for_status()
+                            raw = bytearray()
+                            async for chunk in res.aiter_bytes():
+                                raw.extend(chunk)
+                                if len(raw) > 65536:
+                                    return
+                    break
+                except httpx.HTTPStatusError as error:
+                    if attempt or error.response.status_code not in (
+                        408,
+                        502,
+                        503,
+                        504,
+                    ):
+                        raise
+                    if error.response.headers.get("retry-after") is not None:
+                        raise
+                except (httpx.TransportError, TimeoutError):
+                    if attempt:
+                        raise
+                await asyncio.sleep(0.3)
 
         envelope = json.loads(raw)
         candidate = envelope["candidates"][0]
         if not isinstance(candidate, dict) or candidate.get("finishReason") != "STOP":
+            logging.getLogger(__name__).warning(
+                "Seller explanation fallback: incomplete provider response"
+            )
             return
 
         text = "".join(part["text"] for part in candidate["content"]["parts"])
@@ -780,5 +802,15 @@ async def enrich_with_gemini_explanations(
                 p.explanation = explanation_map[pid_str]
                 p.explanation_source = "GEMINI"
 
-    except Exception:
-        pass
+    except Exception as error:
+        # Never log provider bodies, prompts, URLs or credentials.
+        status = (
+            error.response.status_code
+            if isinstance(error, httpx.HTTPStatusError)
+            else None
+        )
+        logging.getLogger(__name__).warning(
+            "Seller explanation fallback: error_type=%s provider_status=%s",
+            type(error).__name__,
+            status,
+        )
