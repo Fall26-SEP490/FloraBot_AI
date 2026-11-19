@@ -31,6 +31,7 @@ class Settings:
     model: str = ""
     deadline_seconds: float = 1.7
     seller_deadline_seconds: float = 8.0
+    chat_deadline_seconds: float = 18.0
 
     @classmethod
     def from_env(cls):
@@ -40,6 +41,9 @@ class Settings:
             model=os.getenv("GEMINI_MODEL", ""),
             deadline_seconds=float(os.getenv("ADVISOR_DEADLINE_SECONDS", "1.7")),
             seller_deadline_seconds=float(os.getenv("SELLER_DEADLINE_SECONDS", "8.0")),
+            chat_deadline_seconds=float(
+                os.getenv("FLOWER_CHAT_DEADLINE_SECONDS", "18.0")
+            ),
         )
 
     @property
@@ -270,19 +274,41 @@ async def flower_chat_answer(
         },
     }
     try:
-        async with asyncio.timeout(min(settings.seller_deadline_seconds, 8.0)):
-            async with client.stream(
-                "POST",
-                f"https://generativelanguage.googleapis.com/v1beta/models/{settings.model}:generateContent",
-                headers={"x-goog-api-key": settings.api_key},
-                json=body,
-            ) as response:
-                response.raise_for_status()
-                raw = bytearray()
-                async for chunk in response.aiter_bytes():
-                    raw.extend(chunk)
-                    if len(raw) > 32768:
-                        raise ValueError("Oversized model response")
+        # A single bounded retry belongs here, not in FE/BE as well. Never retry
+        # auth/quota errors or invalid model content; cancellation still propagates.
+        async with asyncio.timeout(min(settings.chat_deadline_seconds, 18.0)):
+            for attempt in range(2):
+                try:
+                    async with asyncio.timeout(10.0):
+                        async with client.stream(
+                            "POST",
+                            f"https://generativelanguage.googleapis.com/v1beta/models/{settings.model}:generateContent",
+                            headers={"x-goog-api-key": settings.api_key},
+                            json=body,
+                        ) as response:
+                            response.raise_for_status()
+                            raw = bytearray()
+                            async for chunk in response.aiter_bytes():
+                                raw.extend(chunk)
+                                if len(raw) > 32768:
+                                    raise ValueError("Oversized model response")
+                    break
+                except httpx.HTTPStatusError as error:
+                    if attempt or error.response.status_code not in (
+                        408,
+                        502,
+                        503,
+                        504,
+                    ):
+                        raise
+                    retry_after = error.response.headers.get("retry-after")
+                    # Do not ignore provider-directed backoff by retrying sooner.
+                    if retry_after is not None:
+                        raise
+                except (httpx.TransportError, TimeoutError):
+                    if attempt:
+                        raise
+                await asyncio.sleep(0.3)
         candidate = json.loads(raw)["candidates"][0]
         if candidate.get("finishReason") != "STOP":
             raise ValueError("Incomplete model response")

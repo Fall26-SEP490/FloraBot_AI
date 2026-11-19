@@ -119,3 +119,15 @@ Located in `tools/seasonal_cli.py`:
 - `python tools/seasonal_cli.py demo --output-json demo.json --output-csv demo.csv --target-year 2026 --target-month 3`:
   Generates a deterministic 2-year synthetic dataset explicitly labeled `SYNTHETIC` demonstrating seasonal spikes, steady baselines,
   cold start products, and sparse observation archetypes.
+
+## Flower chat transient recovery
+
+`/flower-chat` permits at most two provider attempts, only for transport/timeouts
+and HTTP 408/502/503/504. Authentication, quota errors, Retry-After responses,
+and invalid/unsafe generated content are not retried. The combined provider budget
+is 18 seconds (FLOWER_CHAT_DEADLINE_SECONDS can lower it), with at most 10 seconds
+per attempt and 0.3 seconds before retry. Cancellation propagates. BE must allow
+20 seconds for this endpoint (typed client 22 seconds). Deploy this AI change
+with the matching BE timeout change; no model/key or FE design changes are needed.
+This improves transient recovery, but persistent provider failures still return
+503. The legacy /suggest and seasonal forecast deadlines are unchanged.

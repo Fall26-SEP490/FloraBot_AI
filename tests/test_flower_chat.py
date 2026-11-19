@@ -139,3 +139,129 @@ def test_kiosk_question_has_context_when_no_product_matches():
     assert result.status_code == 200
     assert result.json()["intent"] == "FLOWERS"
     assert result.json()["suggestions"] == []
+
+
+@pytest.mark.parametrize("status", [408, 502, 503, 504])
+def test_chat_retries_one_transient_provider_failure(status):
+    calls = []
+
+    def provider(request):
+        calls.append(request)
+        return httpx.Response(status) if len(calls) == 1 else reply("FLOWERS", [])
+
+    with client(provider) as api:
+        result = api.post(
+            "/flower-chat",
+            headers=HEADERS,
+            json={
+                "question": "Tư vấn hoa sinh nhật",
+                "audience": "customer",
+                "candidates": [],
+            },
+        )
+    assert result.status_code == 200
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 429])
+def test_chat_does_not_retry_auth_quota_or_bad_requests(status):
+    calls = []
+
+    def provider(request):
+        calls.append(request)
+        return httpx.Response(status)
+
+    with client(provider) as api:
+        result = api.post(
+            "/flower-chat",
+            headers=HEADERS,
+            json={
+                "question": "Tư vấn hoa sinh nhật",
+                "audience": "customer",
+                "candidates": [],
+            },
+        )
+    assert result.status_code == 503
+    assert len(calls) == 1
+
+
+def test_chat_retry_is_bounded_and_respects_provider_backoff():
+    for headers, expected_calls in [({}, 2), ({"Retry-After": "60"}, 1)]:
+        calls = []
+
+        def provider(request):
+            calls.append(request)
+            return httpx.Response(503, headers=headers)
+
+        with client(provider) as api:
+            result = api.post(
+                "/flower-chat",
+                headers=HEADERS,
+                json={
+                    "question": "Tư vấn hoa sinh nhật",
+                    "audience": "customer",
+                    "candidates": [],
+                },
+            )
+        assert result.status_code == 503
+        assert len(calls) == expected_calls
+
+
+def test_chat_transport_failure_retries_once():
+    calls = []
+
+    def provider(request):
+        calls.append(request)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("test timeout", request=request)
+        return reply("FLOWERS", [])
+
+    with client(provider) as api:
+        result = api.post(
+            "/flower-chat",
+            headers=HEADERS,
+            json={
+                "question": "Tư vấn hoa sinh nhật",
+                "audience": "customer",
+                "candidates": [],
+            },
+        )
+    assert result.status_code == 200
+    assert len(calls) == 2
+
+
+def test_chat_total_deadline_and_cancellation_do_not_start_more_attempts():
+    import asyncio
+    from app import FlowerChatRequest, Settings, flower_chat_answer
+    from fastapi import HTTPException
+
+    async def run():
+        calls = []
+
+        async def slow(request):
+            calls.append(request)
+            await asyncio.sleep(1)
+            return reply("FLOWERS", [])
+
+        payload = FlowerChatRequest(
+            question="Tư vấn hoa sinh nhật", audience="customer", candidates=[]
+        )
+        settings = Settings(
+            "test-service-token-with-at-least-32-bytes",
+            "fake-key",
+            "gemini-2.5-flash-lite",
+            chat_deadline_seconds=0.02,
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(slow)) as upstream:
+            with pytest.raises(HTTPException) as error:
+                await flower_chat_answer(payload, settings, upstream)
+            assert error.value.status_code == 503
+            assert len(calls) == 1
+            task = asyncio.create_task(flower_chat_answer(payload, settings, upstream))
+            await asyncio.sleep(0.005)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert len(calls) == 2
+
+    asyncio.run(run())
