@@ -1,6 +1,7 @@
 import asyncio
 import hmac
 import json
+import logging
 import os
 import re
 import time
@@ -234,6 +235,16 @@ FLOWER_CHAT_PROMPT = (
 )
 
 
+def parse_flower_answer(candidate: dict) -> FlowerChatAnswer:
+    if candidate.get("finishReason") != "STOP":
+        raise ValueError("Incomplete model response")
+    # Only use final answer parts. Thinking metadata is not chat content.
+    parts = candidate["content"]["parts"]
+    return FlowerChatAnswer.model_validate_json(
+        "".join(p["text"] for p in parts if not p.get("thought") and "text" in p)
+    )
+
+
 async def flower_chat_answer(
     payload: FlowerChatRequest, settings: Settings, client: httpx.AsyncClient
 ) -> FlowerChatAnswer:
@@ -310,11 +321,7 @@ async def flower_chat_answer(
                         raise
                 await asyncio.sleep(0.3)
         candidate = json.loads(raw)["candidates"][0]
-        if candidate.get("finishReason") != "STOP":
-            raise ValueError("Incomplete model response")
-        answer = FlowerChatAnswer.model_validate_json(
-            "".join(part["text"] for part in candidate["content"]["parts"])
-        )
+        answer = parse_flower_answer(candidate)
         if answer.intent == "OFF_TOPIC":
             return FlowerChatAnswer(
                 intent="OFF_TOPIC", message=FLOWER_REDIRECT, suggestions=[]
@@ -337,7 +344,15 @@ async def flower_chat_answer(
         IndexError,
         TypeError,
         AttributeError,
-    ):
+    ) as exc:
+        # Do not log prompts, model output, URLs, exception messages or credentials.
+        logging.getLogger(__name__).warning(
+            "flower_chat failed category=%s provider_status=%s",
+            type(exc).__name__,
+            exc.response.status_code
+            if isinstance(exc, httpx.HTTPStatusError)
+            else None,
+        )
         raise HTTPException(503, "Flower advisor unavailable.") from None
 
 
